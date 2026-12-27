@@ -25,9 +25,9 @@ const MIN_GAP_MS = 700;                                        // intervalo mini
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const UP_URL = process.env.UPSTASH_REDIS_REST_URL || '';
 const UP_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || '';
-const AV_MAX = Number(process.env.AV_MAX) || 400000;
-const AV_BODY = Math.ceil(AV_MAX * 4 / 3) + 2000;
-const MAX_AVS = Number(process.env.MAX_AVS) || 400;
+const AV_MAX = Number(process.env.AV_MAX) || 8000000;
+const AV_CHUNK = 240000;
+const MAX_AVS = Number(process.env.MAX_AVS) || 200;
 const AV_DIR = path.join(DATA_DIR, 'avatars');
 const ROOM_MEM = Number(process.env.ROOM_MEM) || 400;
 const MAX_HROOMS = Number(process.env.MAX_HROOMS) || 20000;
@@ -113,6 +113,8 @@ setInterval(() => {
   for (const room of Array.from(rooms.keys())) pruneRoom(room);
   const sec = Math.floor(Date.now() / 1000);
   for (const [ip, h] of hits) if (h.sec < sec - 5) hits.delete(ip);
+  const pcut = Date.now() - 120000;
+  for (const [u, p] of pend) if (p.at < pcut) pend.delete(u);
   const cut = Date.now() - 60000;
   for (const [u, t] of lastSay) if (t < cut) lastSay.delete(u);
 }, 10000).unref();
@@ -362,6 +364,11 @@ async function handleSay(room, body, res) {
 }
 
 const avs = new Map();
+const pend = new Map();
+
+function avFile(uid) {
+  return path.join(AV_DIR, uid + '.img');
+}
 
 function avLoad() {
   try {
@@ -371,66 +378,104 @@ function avLoad() {
       if (!m) continue;
       try {
         const meta = JSON.parse(fs.readFileSync(path.join(AV_DIR, f), 'utf8'));
-        const buf = fs.readFileSync(path.join(AV_DIR, m[1] + '.img'));
-        if (typeof meta.tok === 'string' && typeof meta.h === 'string' && buf.length <= AV_MAX) {
-          avs.set(m[1], { tok: meta.tok, h: meta.h, e: meta.e === 'jpg' ? 'jpg' : 'png', buf, at: Number(meta.at) || 0 });
+        const st = fs.statSync(avFile(m[1]));
+        if (typeof meta.tok === 'string' && typeof meta.h === 'string' && st.size <= AV_MAX) {
+          avs.set(m[1], { tok: meta.tok, h: meta.h, e: meta.e === 'jpg' ? 'jpg' : 'png', size: st.size, at: Number(meta.at) || 0 });
         }
       } catch (e) {}
     }
     console.log('fotos de perfil carregadas: ' + avs.size);
   } catch (e) {
-    console.warn('fotos de perfil: sem disco (' + e.message + '), ficam so na memoria');
+    console.warn('fotos de perfil: sem disco (' + e.message + ')');
   }
-}
-
-function avSave(uid, a) {
-  fs.promises.mkdir(AV_DIR, { recursive: true })
-    .then(() => fs.promises.writeFile(path.join(AV_DIR, uid + '.img'), a.buf))
-    .then(() => fs.promises.writeFile(path.join(AV_DIR, uid + '.json'), JSON.stringify({ tok: a.tok, h: a.h, e: a.e, at: a.at })))
-    .catch(() => {});
 }
 
 function avDrop(uid) {
-  fs.promises.unlink(path.join(AV_DIR, uid + '.img')).catch(() => {});
+  fs.promises.unlink(avFile(uid)).catch(() => {});
   fs.promises.unlink(path.join(AV_DIR, uid + '.json')).catch(() => {});
 }
 
-function handleAv(req, res, url, uid, del) {
-  if (req.method === 'GET' && !del) {
-    const a = avs.get(uid);
-    if (!a) return send(res, 404, { error: 'sem foto' });
-    if (url.searchParams.get('h') === a.h) return send(res, 200, { h: a.h, same: true });
-    return send(res, 200, { h: a.h, e: a.e, d: a.buf.toString('base64') });
+async function avGet(res, url, uid) {
+  const a = avs.get(uid);
+  if (!a) return send(res, 404, { error: 'sem foto' });
+  const n = Math.ceil(a.size / AV_CHUNK);
+  const iRaw = url.searchParams.get('i');
+  if (iRaw === null) return send(res, 200, { h: a.h, e: a.e, n, z: a.size });
+  const i = Number(iRaw);
+  if (!Number.isInteger(i) || i < 0 || i >= n) return send(res, 400, { error: 'parte invalida' });
+  let fh;
+  try {
+    fh = await fs.promises.open(avFile(uid), 'r');
+    const buf = Buffer.alloc(Math.min(AV_CHUNK, a.size - i * AV_CHUNK));
+    await fh.read(buf, 0, buf.length, i * AV_CHUNK);
+    return send(res, 200, { h: a.h, i, d: buf.toString('base64') });
+  } catch (e) {
+    return send(res, 500, { error: 'falha ao ler a foto' });
+  } finally {
+    if (fh) await fh.close().catch(() => {});
   }
+}
+
+async function avPost(res, uid, del, b) {
+  const tok = b.t;
+  if (typeof tok !== 'string' || !TOK_RE.test(tok)) return send(res, 400, { error: 'token invalido' });
+  const cur = avs.get(uid);
+  if (cur && cur.tok !== tok) return send(res, 403, { error: 'esse perfil ja tem outro dono' });
+  if (del) {
+    pend.delete(uid);
+    if (cur) { avs.delete(uid); avDrop(uid); }
+    return send(res, 200, { ok: true });
+  }
+  const i = b.i;
+  const n = b.n;
+  if (!Number.isInteger(i) || !Number.isInteger(n) || n < 1 || n > Math.ceil(AV_MAX / AV_CHUNK) || i < 0 || i >= n) return send(res, 400, { error: 'parte invalida' });
+  if (typeof b.d !== 'string' || b.d.length < 4) return send(res, 400, { error: 'imagem invalida' });
+  const part = Buffer.from(b.d, 'base64');
+  if (part.length > AV_CHUNK) return send(res, 413, { error: 'parte grande demais' });
+  let p = pend.get(uid);
+  if (i === 0) {
+    if (!p && pend.size >= 10) return send(res, 503, { error: 'servidor ocupado, tente de novo' });
+    p = { tok, n, parts: new Array(n), got: 0, at: Date.now() };
+    pend.set(uid, p);
+  } else if (!p || p.tok !== tok || p.n !== n) {
+    return send(res, 409, { error: 'recomece o envio' });
+  }
+  if (!p.parts[i]) p.got += 1;
+  p.parts[i] = part;
+  p.at = Date.now();
+  if (p.got < n) return send(res, 200, { ok: true, part: i });
+  pend.delete(uid);
+  const buf = Buffer.concat(p.parts);
+  if (buf.length > AV_MAX) return send(res, 413, { error: 'imagem grande demais (max ' + Math.floor(AV_MAX / 1048576) + ' MB)' });
+  let e = null;
+  if (buf.length > 16 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) e = 'png';
+  else if (buf.length > 16 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) e = 'jpg';
+  if (!e) return send(res, 400, { error: 'so png ou jpg' });
+  const h = crypto.createHash('sha1').update(buf).digest('hex').slice(0, 16);
+  const a = { tok, h, e, size: buf.length, at: Date.now() };
+  try {
+    await fs.promises.mkdir(AV_DIR, { recursive: true });
+    await fs.promises.writeFile(avFile(uid), buf);
+    await fs.promises.writeFile(path.join(AV_DIR, uid + '.json'), JSON.stringify({ tok, h, e, at: a.at }));
+  } catch (err) {
+    console.error('erro ao gravar foto:', err.message);
+    return send(res, 500, { error: 'falha ao gravar a foto' });
+  }
+  avs.set(uid, a);
+  if (avs.size > MAX_AVS) {
+    let oldK = null;
+    let oldT = Infinity;
+    for (const [k, v] of avs) if (k !== uid && v.at < oldT) { oldT = v.at; oldK = k; }
+    if (oldK !== null) { avs.delete(oldK); avDrop(oldK); }
+  }
+  return send(res, 200, { ok: true, h });
+}
+
+function handleAv(req, res, url, uid, del) {
+  const fail = (e) => { console.error(e); send(res, 500, { error: 'erro interno' }); };
+  if (req.method === 'GET' && !del) return avGet(res, url, uid).catch(fail);
   if (req.method !== 'POST') return send(res, 405, { error: 'metodo nao permitido' });
-  return readJson(req, res, (b) => {
-    const tok = b.t;
-    if (typeof tok !== 'string' || !TOK_RE.test(tok)) return send(res, 400, { error: 'token invalido' });
-    const cur = avs.get(uid);
-    if (cur && cur.tok !== tok) return send(res, 403, { error: 'esse perfil ja tem outro dono' });
-    if (del) {
-      if (cur) { avs.delete(uid); avDrop(uid); }
-      return send(res, 200, { ok: true });
-    }
-    if (typeof b.d !== 'string' || b.d.length < 16) return send(res, 400, { error: 'imagem invalida' });
-    const buf = Buffer.from(b.d, 'base64');
-    if (buf.length > AV_MAX) return send(res, 413, { error: 'imagem grande demais (max ' + Math.floor(AV_MAX / 1024) + ' KB)' });
-    let e = null;
-    if (buf.length > 16 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) e = 'png';
-    else if (buf.length > 16 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) e = 'jpg';
-    if (!e) return send(res, 400, { error: 'so png ou jpg' });
-    const h = crypto.createHash('sha1').update(buf).digest('hex').slice(0, 16);
-    const a = { tok, h, e, buf, at: Date.now() };
-    avs.set(uid, a);
-    if (avs.size > MAX_AVS) {
-      let oldK = null;
-      let oldT = Infinity;
-      for (const [k, v] of avs) if (k !== uid && v.at < oldT) { oldT = v.at; oldK = k; }
-      if (oldK !== null) { avs.delete(oldK); avDrop(oldK); }
-    }
-    avSave(uid, a);
-    return send(res, 200, { ok: true, h });
-  }, AV_BODY);
+  return readJson(req, res, (b) => { avPost(res, uid, del, b).catch(fail); });
 }
 
 const server = http.createServer((req, res) => {
