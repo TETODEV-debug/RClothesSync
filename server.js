@@ -4,6 +4,7 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
 const PORT = Number(process.env.PORT) || 8787;
 const MAX_BODY = Number(process.env.MAX_BODY) || 400000;      // bytes por requisicao
@@ -24,8 +25,16 @@ const MIN_GAP_MS = 700;                                        // intervalo mini
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const UP_URL = process.env.UPSTASH_REDIS_REST_URL || '';
 const UP_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || '';
+const AV_MAX = Number(process.env.AV_MAX) || 400000;
+const AV_BODY = Math.ceil(AV_MAX * 4 / 3) + 2000;
+const MAX_AVS = Number(process.env.MAX_AVS) || 400;
+const AV_DIR = path.join(DATA_DIR, 'avatars');
+const ROOM_MEM = Number(process.env.ROOM_MEM) || 400;
+const MAX_HROOMS = Number(process.env.MAX_HROOMS) || 20000;
+const HIST_RE = /^(HATSUNICK|HATSUDM)_/;
+const TOK_RE = /^[A-Za-z0-9]{16,64}$/;
 
-const ROOM_RE = /^[A-Za-z0-9_-]{6,32}$/;
+const ROOM_RE = /^[A-Za-z0-9_.-]{6,40}$/;
 const CLIENT_RE = /^[A-Za-z0-9]{8,32}$/;
 
 const rooms = new Map(); // room -> Map(clientId -> { name, userId, rev, data, seen })
@@ -40,16 +49,17 @@ function send(res, code, obj) {
   res.end(body);
 }
 
-function readJson(req, res, cb) {
+function readJson(req, res, cb, maxBytes) {
+  const limitB = maxBytes || MAX_BODY;
   let size = 0;
   const chunks = [];
   let aborted = false;
   req.on('data', (c) => {
     if (aborted) return;
     size += c.length;
-    if (size > MAX_BODY) {
+    if (size > limitB) {
       aborted = true;
-      send(res, 413, { error: 'payload grande demais (limite ' + MAX_BODY + ' bytes)' });
+      send(res, 413, { error: 'payload grande demais (limite ' + limitB + ' bytes)' });
       req.destroy();
       return;
     }
@@ -135,7 +145,7 @@ function handlePush(room, body, res) {
   return send(res, 200, { ok: true, rev });
 }
 
-function handlePull(room, url, res) {
+async function handlePull(room, url, res) {
   const c = url.searchParams.get('c') || '';
   if (!CLIENT_RE.test(c)) return send(res, 400, { error: 'client id invalido' });
   const noData = url.searchParams.get('nodata') === '1';
@@ -166,7 +176,14 @@ function handlePull(room, url, res) {
   }
   const resp = { peers: out, registered };
   const gRaw = url.searchParams.get('gafter');
-  if (gRaw !== null && room === GLOBAL_ROOM && chatReady) resp.g = buildG(gRaw);
+  if (gRaw !== null) {
+    const hs = histFor(room);
+    if (hs) {
+      if (!hs.ready && room !== GLOBAL_ROOM) await waitReady(hs);
+      if (hs.ready) resp.g = buildG(hs, gRaw);
+      else if (room !== GLOBAL_ROOM) return send(res, 503, { error: 'historico carregando, tente de novo' });
+    }
+  }
   return send(res, 200, resp);
 }
 
@@ -183,9 +200,10 @@ function handleLeave(room, body, res) {
 }
 
 
-// ====================== HISTORICO DO CHAT GLOBAL ======================
-// Cada mensagem recebe um numero (s) que so cresce. O cliente pede "tudo depois de s".
-// Formato gravado: {u: userId, n: nome, t: segundos, x: texto}. O numero s e a posicao na lista.
+function safeName(room) {
+  return room.replace(/[^A-Za-z0-9_-]/g, (c) => '~' + c.charCodeAt(0).toString(16));
+}
+
 function makeMemoryStore() {
   let count = 0;
   return {
@@ -195,20 +213,20 @@ function makeMemoryStore() {
   };
 }
 
-function makeFileStore() {
-  const file = path.join(DATA_DIR, 'chat-global.jsonl');
+function makeFileStore(room) {
+  const file = path.join(DATA_DIR, room === GLOBAL_ROOM ? 'chat-global.jsonl' : 'chat-' + safeName(room) + '.jsonl');
   let count = 0;
   let chain = Promise.resolve();
   return {
     kind: 'arquivo ' + file,
-    async init() {
+    async init(memMax) {
       fs.mkdirSync(DATA_DIR, { recursive: true });
       const tail = [];
       if (fs.existsSync(file)) {
         const lines = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean);
         count = lines.length;
-        for (let i = Math.max(0, lines.length - MEM_MAX); i < lines.length; i++) {
-          try { tail.push(Object.assign({ s: i + 1 }, JSON.parse(lines[i]))); } catch (e) { /* linha ruim: ignora */ }
+        for (let i = Math.max(0, lines.length - memMax); i < lines.length; i++) {
+          try { tail.push(Object.assign({ s: i + 1 }, JSON.parse(lines[i]))); } catch (e) {}
         }
       }
       return { tail, total: count };
@@ -223,8 +241,8 @@ function makeFileStore() {
   };
 }
 
-function makeUpstashStore() {
-  const key = process.env.UPSTASH_KEY || 'hatsu:chat:global';
+function makeUpstashStore(room) {
+  const key = room === GLOBAL_ROOM ? (process.env.UPSTASH_KEY || 'hatsu:chat:global') : 'hatsu:chat:' + room;
   async function cmd(args) {
     const r = await fetch(UP_URL, {
       method: 'POST',
@@ -237,13 +255,13 @@ function makeUpstashStore() {
   }
   return {
     kind: 'Upstash Redis',
-    async init() {
+    async init(memMax) {
       const total = Number(await cmd(['LLEN', key])) || 0;
-      const from = Math.max(0, total - MEM_MAX);
+      const from = Math.max(0, total - memMax);
       const items = total > 0 ? await cmd(['LRANGE', key, String(from), '-1']) : [];
       const tail = [];
       items.forEach((raw, i) => {
-        try { tail.push(Object.assign({ s: from + i + 1 }, JSON.parse(raw))); } catch (e) { /* ignora */ }
+        try { tail.push(Object.assign({ s: from + i + 1 }, JSON.parse(raw))); } catch (e) {}
       });
       return { tail, total };
     },
@@ -251,26 +269,42 @@ function makeUpstashStore() {
   };
 }
 
-const store = (UP_URL && UP_TOKEN) ? makeUpstashStore() : makeFileStore();
-let chatReady = false;
-let lastSeq = 0;
-let hist = [];                 // ordenado por s
-const lastSay = new Map();     // userId -> ultimo envio (ms)
+function makeStore(room) {
+  return (UP_URL && UP_TOKEN) ? makeUpstashStore(room) : makeFileStore(room);
+}
 
-async function chatInit() {
+const hrooms = new Map();
+const lastSay = new Map();
+
+function histFor(room) {
+  let h = hrooms.get(room);
+  if (h) return h;
+  if (room !== GLOBAL_ROOM && !HIST_RE.test(room)) return null;
+  if (hrooms.size >= MAX_HROOMS) return null;
+  h = { room, hist: [], lastSeq: 0, ready: false, store: makeStore(room), memMax: room === GLOBAL_ROOM ? MEM_MAX : ROOM_MEM };
+  hrooms.set(room, h);
+  h.readyP = histInit(h);
+  return h;
+}
+
+async function histInit(h) {
   for (;;) {
     try {
-      const r = await store.init();
-      hist = r.tail;
-      lastSeq = Math.max(r.total, hist.length ? hist[hist.length - 1].s : 0);
-      chatReady = true;
-      console.log('historico do chat pronto: ' + lastSeq + ' mensagens, guardado em ' + store.kind);
+      const r = await h.store.init(h.memMax);
+      h.hist = r.tail;
+      h.lastSeq = Math.max(r.total, h.hist.length ? h.hist[h.hist.length - 1].s : 0);
+      h.ready = true;
+      if (h.room === GLOBAL_ROOM) console.log('historico do chat pronto: ' + h.lastSeq + ' mensagens, guardado em ' + h.store.kind);
       return;
     } catch (e) {
-      console.error('falha ao carregar historico (' + e.message + '), tentando de novo em 5s');
+      console.error('falha ao carregar historico de ' + h.room + ' (' + e.message + '), tentando de novo em 5s');
       await new Promise((ok) => setTimeout(ok, 5000));
     }
   }
+}
+
+function waitReady(h) {
+  return Promise.race([h.readyP, new Promise((ok) => setTimeout(ok, 6000))]);
 }
 
 function cleanText(v, max) {
@@ -279,49 +313,124 @@ function cleanText(v, max) {
   return Array.from(t).slice(0, max).join('').trim();
 }
 
-function buildG(afterRaw) {
+function buildG(h, afterRaw) {
   let after = Number(afterRaw);
   if (!Number.isFinite(after)) after = -1;
   let reset = false;
-  if (after > lastSeq) { reset = true; after = -1; } // o historico do servidor foi apagado/recomecou
+  if (after > h.lastSeq) { reset = true; after = -1; }
   let msgs;
   if (after < 0) {
-    msgs = hist.slice(-JOIN_HISTORY);
+    msgs = h.hist.slice(-JOIN_HISTORY);
   } else {
-    let i = hist.length;
-    while (i > 0 && hist[i - 1].s > after) i--;
-    msgs = hist.slice(i, i + PAGE_MAX);
+    let i = h.hist.length;
+    while (i > 0 && h.hist[i - 1].s > after) i--;
+    msgs = h.hist.slice(i, i + PAGE_MAX);
   }
-  const last = msgs.length ? msgs[msgs.length - 1].s : (after >= 0 ? after : lastSeq);
+  const last = msgs.length ? msgs[msgs.length - 1].s : (after >= 0 ? after : h.lastSeq);
   const out = { msgs: msgs.map((m) => ({ s: m.s, u: m.u, n: m.n, t: m.t, x: m.x })), last };
   if (reset) out.reset = true;
   return out;
 }
 
 async function handleSay(room, body, res) {
-  if (room !== GLOBAL_ROOM) return send(res, 404, { error: 'sala sem historico' });
-  if (!chatReady) return send(res, 503, { error: 'historico carregando, tente de novo' });
+  const h = histFor(room);
+  if (!h) return send(res, 404, { error: 'sala sem historico' });
+  if (!h.ready) await waitReady(h);
+  if (!h.ready) return send(res, 503, { error: 'historico carregando, tente de novo' });
   if (typeof body.userId !== 'number' || !Number.isFinite(body.userId)) return send(res, 400, { error: 'userId invalido' });
   const text = cleanText(body.text, MAX_TEXT);
   if (!text) return send(res, 400, { error: 'mensagem vazia' });
   const name = cleanText(body.n, 40) || cleanText(body.name, 40) || '?';
   const now = Date.now();
-  const prev = lastSay.get(body.userId) || 0;
+  const gapKey = room + ':' + body.userId;
+  const prev = lastSay.get(gapKey) || 0;
   if (now - prev < MIN_GAP_MS) return send(res, 429, { error: 'devagar' });
-  lastSay.set(body.userId, now);
+  lastSay.set(gapKey, now);
   const m = { u: body.userId, n: name, t: Math.floor(now / 1000), x: text };
   let s;
   try {
-    s = await store.append(m);
+    s = await h.store.append(m);
   } catch (e) {
     console.error('erro ao gravar mensagem:', e.message);
     return send(res, 502, { error: 'falha ao gravar a mensagem' });
   }
-  hist.push(Object.assign({ s }, m));
-  if (hist.length > 1 && hist[hist.length - 2].s > s) hist.sort((a, b) => a.s - b.s);
-  while (hist.length > MEM_MAX) hist.shift();
-  if (s > lastSeq) lastSeq = s;
+  h.hist.push(Object.assign({ s }, m));
+  if (h.hist.length > 1 && h.hist[h.hist.length - 2].s > s) h.hist.sort((x, y) => x.s - y.s);
+  while (h.hist.length > h.memMax) h.hist.shift();
+  if (s > h.lastSeq) h.lastSeq = s;
   return send(res, 200, { ok: true, s, t: m.t });
+}
+
+const avs = new Map();
+
+function avLoad() {
+  try {
+    fs.mkdirSync(AV_DIR, { recursive: true });
+    for (const f of fs.readdirSync(AV_DIR)) {
+      const m = f.match(/^(\d{1,13})\.json$/);
+      if (!m) continue;
+      try {
+        const meta = JSON.parse(fs.readFileSync(path.join(AV_DIR, f), 'utf8'));
+        const buf = fs.readFileSync(path.join(AV_DIR, m[1] + '.img'));
+        if (typeof meta.tok === 'string' && typeof meta.h === 'string' && buf.length <= AV_MAX) {
+          avs.set(m[1], { tok: meta.tok, h: meta.h, e: meta.e === 'jpg' ? 'jpg' : 'png', buf, at: Number(meta.at) || 0 });
+        }
+      } catch (e) {}
+    }
+    console.log('fotos de perfil carregadas: ' + avs.size);
+  } catch (e) {
+    console.warn('fotos de perfil: sem disco (' + e.message + '), ficam so na memoria');
+  }
+}
+
+function avSave(uid, a) {
+  fs.promises.mkdir(AV_DIR, { recursive: true })
+    .then(() => fs.promises.writeFile(path.join(AV_DIR, uid + '.img'), a.buf))
+    .then(() => fs.promises.writeFile(path.join(AV_DIR, uid + '.json'), JSON.stringify({ tok: a.tok, h: a.h, e: a.e, at: a.at })))
+    .catch(() => {});
+}
+
+function avDrop(uid) {
+  fs.promises.unlink(path.join(AV_DIR, uid + '.img')).catch(() => {});
+  fs.promises.unlink(path.join(AV_DIR, uid + '.json')).catch(() => {});
+}
+
+function handleAv(req, res, url, uid, del) {
+  if (req.method === 'GET' && !del) {
+    const a = avs.get(uid);
+    if (!a) return send(res, 404, { error: 'sem foto' });
+    if (url.searchParams.get('h') === a.h) return send(res, 200, { h: a.h, same: true });
+    return send(res, 200, { h: a.h, e: a.e, d: a.buf.toString('base64') });
+  }
+  if (req.method !== 'POST') return send(res, 405, { error: 'metodo nao permitido' });
+  return readJson(req, res, (b) => {
+    const tok = b.t;
+    if (typeof tok !== 'string' || !TOK_RE.test(tok)) return send(res, 400, { error: 'token invalido' });
+    const cur = avs.get(uid);
+    if (cur && cur.tok !== tok) return send(res, 403, { error: 'esse perfil ja tem outro dono' });
+    if (del) {
+      if (cur) { avs.delete(uid); avDrop(uid); }
+      return send(res, 200, { ok: true });
+    }
+    if (typeof b.d !== 'string' || b.d.length < 16) return send(res, 400, { error: 'imagem invalida' });
+    const buf = Buffer.from(b.d, 'base64');
+    if (buf.length > AV_MAX) return send(res, 413, { error: 'imagem grande demais (max ' + Math.floor(AV_MAX / 1024) + ' KB)' });
+    let e = null;
+    if (buf.length > 16 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) e = 'png';
+    else if (buf.length > 16 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) e = 'jpg';
+    if (!e) return send(res, 400, { error: 'so png ou jpg' });
+    const h = crypto.createHash('sha1').update(buf).digest('hex').slice(0, 16);
+    const a = { tok, h, e, buf, at: Date.now() };
+    avs.set(uid, a);
+    if (avs.size > MAX_AVS) {
+      let oldK = null;
+      let oldT = Infinity;
+      for (const [k, v] of avs) if (k !== uid && v.at < oldT) { oldT = v.at; oldK = k; }
+      if (oldK !== null) { avs.delete(oldK); avDrop(oldK); }
+    }
+    avSave(uid, a);
+    return send(res, 200, { ok: true, h });
+  }, AV_BODY);
 }
 
 const server = http.createServer((req, res) => {
@@ -331,15 +440,21 @@ const server = http.createServer((req, res) => {
   } catch (e) {
     return send(res, 400, { error: 'url invalida' });
   }
-  if (req.method === 'GET' && url.pathname === '/health') return send(res, 200, { ok: true, chat: chatReady, msgs: lastSeq });
+  if (req.method === 'GET' && url.pathname === '/health') {
+    const g = hrooms.get(GLOBAL_ROOM);
+    return send(res, 200, { ok: true, chat: !!(g && g.ready), msgs: g ? g.lastSeq : 0, avs: avs.size });
+  }
   if (limited(req)) return send(res, 429, { error: 'muitas requisicoes' });
+
+  const am = url.pathname.match(/^\/a\/(\d{1,13})(?:\/(del))?$/);
+  if (am) return handleAv(req, res, url, am[1], am[2] === 'del');
 
   const m = url.pathname.match(/^\/r\/([^/]+)(?:\/(push|leave|say))?$/);
   if (!m || !ROOM_RE.test(m[1])) return send(res, 404, { error: 'rota invalida' });
   const room = m[1];
   const action = m[2];
 
-  if (req.method === 'GET' && !action) return handlePull(room, url, res);
+  if (req.method === 'GET' && !action) return handlePull(room, url, res).catch((e) => { console.error(e); send(res, 500, { error: 'erro interno' }); });
   if (req.method === 'POST' && action === 'push') return readJson(req, res, (b) => handlePush(room, b, res));
   if (req.method === 'POST' && action === 'leave') return readJson(req, res, (b) => handleLeave(room, b, res));
   if (req.method === 'POST' && action === 'say') return readJson(req, res, (b) => { handleSay(room, b, res).catch((e) => { console.error(e); send(res, 500, { error: 'erro interno' }); }); });
@@ -351,5 +466,6 @@ server.listen(PORT, () => {
   if (!UP_URL && process.env.RENDER && !process.env.DATA_DIR) {
     console.warn('AVISO: no Render gratuito o disco e apagado ao reiniciar/dormir. Para guardar o historico para sempre configure UPSTASH_REDIS_REST_URL e UPSTASH_REDIS_REST_TOKEN (ou um Disk com DATA_DIR).');
   }
-  chatInit();
+  avLoad();
+  histFor(GLOBAL_ROOM);
 });
