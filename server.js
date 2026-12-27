@@ -9,7 +9,9 @@ const MAX_ROOMS = Number(process.env.MAX_ROOMS) || 500;
 const MAX_PEERS = Number(process.env.MAX_PEERS) || 8;          // clientes que enviam, por sala
 const PEER_TTL_MS = Number(process.env.PEER_TTL_MS) || 25000;  // sem poll por esse tempo = saiu
 const RATE_PER_SEC = Number(process.env.RATE_PER_SEC) || 20;   // requisicoes/s por IP
-const TRUST_PROXY = process.env.TRUST_PROXY === '1';           // usar X-Forwarded-For (atras de proxy)
+const TRUST_PROXY = process.env.TRUST_PROXY === '1' || !!process.env.RENDER; // usar X-Forwarded-For (atras de proxy)
+const CHAT_PEERS = Number(process.env.CHAT_PEERS) || 200;     // limite de pessoas na sala do chat
+const CHAT_ROOM_RE = /^HATSUCHAT/;                           // salas do chat global
 
 const ROOM_RE = /^[A-Za-z0-9_-]{6,32}$/;
 const CLIENT_RE = /^[A-Za-z0-9]{8,32}$/;
@@ -101,7 +103,7 @@ function handlePush(room, body, res) {
     return send(res, 400, { error: 'userId invalido' });
   }
   const data = body.data;
-  if (data === null || typeof data !== 'object' || Array.isArray(data) || data.__t !== 'T') {
+  if (data === null || typeof data !== 'object' || Array.isArray(data) || (data.__t !== 'T' && data.__t !== 'CHAT')) {
     return send(res, 400, { error: 'data invalido' });
   }
   pruneRoom(room);
@@ -112,7 +114,8 @@ function handlePush(room, body, res) {
     rooms.set(room, peers);
   }
   const existing = peers.get(c);
-  if (!existing && peers.size >= MAX_PEERS) return send(res, 403, { error: 'sala cheia' });
+  const maxPeers = CHAT_ROOM_RE.test(room) ? CHAT_PEERS : MAX_PEERS;
+  if (!existing && peers.size >= maxPeers) return send(res, 403, { error: 'sala cheia' });
   const rev = (existing ? existing.rev : 0) + 1;
   peers.set(c, { name: body.name, userId: body.userId, rev, data, seen: Date.now() });
   return send(res, 200, { ok: true, rev });
